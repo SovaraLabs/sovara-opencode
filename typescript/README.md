@@ -57,12 +57,16 @@ See the [OpenCode](https://docs.sovara-labs.com/integrations/opencode) and
 ```sh
 npm ci
 npm run check      # typecheck, unit tests, build
-npm run test:e2e   # real OpenCode against a real Sovara exec server
+npm run test:e2e   # real OpenCode against a real Sovara exec server, scripted model
+npm run test:live  # the same with a real, paid model
 ```
 
-The end-to-end test needs OpenCode 2 (`opencode` on `PATH` or `OPENCODE_BIN`) and a sovara
-checkout (`SOVARA_SOURCE_DIR`, default `../../sovara`) with `uv sync` done and the development
-Postgres running; it calls no paid model.
+Both need OpenCode 2 (`opencode` on `PATH` or `OPENCODE_BIN`) and a sovara checkout
+(`SOVARA_SOURCE_DIR`, default `../../sovara`) with `uv sync` done and the development Postgres
+running. `test:e2e` calls no paid model. `test:live` runs only with a provider key set, such as
+`ANTHROPIC_API_KEY`; it uses `anthropic/claude-haiku-5-5` unless `SOVARA_LIVE_MODEL` names
+another, and costs a few cents per run. Run it before a release and after changing how requests
+or replies are recorded.
 
 ## License
 
