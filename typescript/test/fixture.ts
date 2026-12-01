@@ -13,6 +13,7 @@ export async function fixtureServer() {
   const calls: Call[] = [];
   let rejectPath: RegExp | undefined;
   let blockedPath: RegExp | undefined;
+  let slow: { path: RegExp; ms: number } | undefined;
   let reached: (() => void) | undefined;
   let down = false;
   let lessons: { retrieval_id: string; text: string } | null = {
@@ -35,6 +36,7 @@ export async function fixtureServer() {
       return;
     }
     res.setHeader("content-type", "application/json");
+    if (slow?.path.test(path)) await new Promise((resolve) => setTimeout(resolve, slow!.ms));
     if (blockedPath?.test(path)) {
       blockedPath = undefined;
       reached?.();
@@ -94,6 +96,10 @@ export async function fixtureServer() {
     to: (suffix: string) => calls.filter((call) => call.path.endsWith(suffix)),
     reject(path?: RegExp) {
       rejectPath = path;
+    },
+    /** Answer requests to path only after ms. */
+    delay(path: RegExp, ms: number) {
+      slow = { path, ms };
     },
     blockNext(path: RegExp): Promise<void> {
       blockedPath = path;

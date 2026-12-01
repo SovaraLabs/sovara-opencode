@@ -11,7 +11,7 @@ import { SessionRecorder, type Connection } from "./recorder.js";
 
 type Context = Parameters<Plugin.Plugin["setup"]>[0];
 
-/** How long unloading waits for replies still on the event stream. */
+/** How long unloading waits for replies still on the event stream, then for event work. */
 const DISPOSE_WAIT_MS = 2_000;
 
 /** Execution events that end a recording, with the reason pending steps are cancelled. */
@@ -143,10 +143,14 @@ export function createPlugin(connection: Connection = {}): Plugin.Plugin {
           }
         }
       };
+      // Event work in flight, such as closing a recording, which unloading lets finish.
+      const inFlight = new Set<Promise<void>>();
       void (async () => {
-        for await (const event of ctx.event.subscribe({ types: EVENTS, signal: listening.signal }))
+        for await (const event of ctx.event.subscribe({ types: EVENTS, signal: listening.signal })) {
           // Not awaited: Sovara requests never hold up the stream that pairs replies with steps.
-          void guarded(event.type, () => handle(event));
+          const work = guarded(event.type, () => handle(event)).finally(() => inFlight.delete(work));
+          inFlight.add(work);
+        }
       })().catch((error) => {
         if (!listening.signal.aborted) logFailure("subscribe", error);
       });
@@ -157,7 +161,15 @@ export function createPlugin(connection: Connection = {}): Plugin.Plugin {
         while ([...sessions.values()].some((recorder) => recorder.awaitingReplies) && Date.now() < deadline)
           await new Promise((resolve) => setTimeout(resolve, 50));
         listening.abort();
-        await Promise.all([...sessions.values()].map((recorder) => guarded("dispose", () => recorder.closeAll("SessionClosed"))));
+        // OpenCode may exit once this returns, so recordings that ended executions are still
+        // closing must finish first, within a bound.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const settled = Promise.allSettled([...inFlight]);
+        const timeout = new Promise((resolve) => (timer = setTimeout(resolve, DISPOSE_WAIT_MS)));
+        await Promise.all([
+          Promise.race([settled, timeout]).finally(() => clearTimeout(timer)),
+          ...[...sessions.values()].map((recorder) => guarded("dispose", () => recorder.closeAll("SessionClosed"))),
+        ]);
       };
     },
   };
