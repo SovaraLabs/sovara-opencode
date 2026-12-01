@@ -109,6 +109,12 @@ test.skipIf(!available)(
       assert.equal(llm.input_tokens, 11);
       const applied = recording.lesson_retrievals.filter((row: any) => row.applied_lessons.length);
       assert.ok(applied.some((row: any) => row.step_uuid === llm.step_uuid));
+      // Every recording, the subagent's included, is closed before OpenCode exits.
+      const child = recording.steps.find((step: any) => step.step_type === "subtrace").child_trace_id;
+      const subagent = await (await fetch(`${url}/e2e/recordings/${child}`)).json();
+      const statuses = [...recording.recordings, ...subagent.recordings].map((row: any) => row.status);
+      assert.ok(statuses.length >= 2);
+      assert.ok(statuses.every((status: string) => status === "completed"), JSON.stringify(statuses));
     } finally {
       model.server.close();
       if (backend.exitCode === null) {

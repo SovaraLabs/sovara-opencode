@@ -268,6 +268,17 @@ test("unloading the plugin closes open recordings", async () => {
   assert.equal(outcome.status, "cancelled");
 });
 
+test("unloading waits for a recording that is still closing", async () => {
+  const host = await fakeHost(backend.url);
+  await host.turn("ses_1", "Hi");
+  await host.hook("session.experimental.idle", { sessionID: "ses_1", background: [] });
+  // OpenCode may exit right after unloading, while the ended execution's recording closes.
+  backend.delay(/\/log-fields$/, 300);
+  await host.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+  await host.dispose();
+  assert.equal(backend.to("/complete").length, 1);
+});
+
 test("the project comes from the plugin options, SOVARA_PROJECT, then the directory", () => {
   assert.equal(projectName({ projectName: " billing " }, "/work/repo"), "billing");
   process.env.SOVARA_PROJECT = "from-env";
