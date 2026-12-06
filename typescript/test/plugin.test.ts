@@ -49,9 +49,14 @@ test("records a prompt as a turn on the session's trace, with lessons added to t
   // The step reports what was sent: the conversation, then the lessons.
   assert.equal(finish.body.execution.injected_retrieval_id, "retrieval-1");
   assert.equal(finish.body.execution.input.messages.at(-1).content[0].text, "Use a deterministic clock.");
-  const log = backend.to("/exec/log-fields")[0]!;
-  assert.equal(log.body.payload.trace_input, "Fix the failing test");
-  assert.equal(log.body.payload.trace_output, "Done.");
+  // The turn ends with the reply as its output, after the step that produced it, and the
+  // trace's own input and output are left alone.
+  const [end] = backend.to("/end");
+  assert.equal(end!.path, "/exec/traces/trace-1/turns/turn-1/end");
+  assert.deepEqual(end!.body, { turn_output: "Done.", step_uuid: started!.body.step_uuid });
+  assert.ok(backend.calls.indexOf(finish) < backend.calls.indexOf(end!));
+  assert.ok(backend.calls.indexOf(end!) < backend.calls.indexOf(backend.to("/complete")[0]!));
+  assert.equal(backend.to("/exec/log-fields").length, 0);
   assert.equal(backend.to("/complete").length, 1);
   // Credentials travel in headers only, never in recorded data.
   assert.doesNotMatch(JSON.stringify(backend.calls.map((call) => call.body)), /agent-secret|recording-secret/);
@@ -89,11 +94,15 @@ test("records tool calls and the model's tool requests", async () => {
 
   const tools = backend.to("/steps").map((call) => call.body.call).filter((call) => call.kind === "tool");
   assert.deepEqual(tools.map((call) => [call.name, call.call_id]), [["read", "call_1"], ["shell", "call_2"]]);
-  const outcomes = backend.calls.map((call) => call.body.outcome).filter(Boolean);
-  assert.deepEqual(outcomes[0], { status: "success", output: { content: "hello" } });
-  assert.equal(outcomes[1].status, "error");
-  assert.equal(outcomes[1].error.message, "exit 1");
-  assert.deepEqual(outcomes[2].output.message.content, [
+  // Reports are sent in the background and may arrive in any order: match them by step.
+  const outcome = (callID: string) => {
+    const step = backend.to("/steps").find((call) => (call.body.call.call_id ?? "model") === callID)!;
+    return backend.to(`/steps/${step.body.step_uuid}/finalize`)[0]!.body.outcome;
+  };
+  assert.deepEqual(outcome("call_1"), { status: "success", output: { content: "hello" } });
+  assert.equal(outcome("call_2").status, "error");
+  assert.equal(outcome("call_2").error.message, "exit 1");
+  assert.deepEqual(outcome("model").output.message.content, [
     { type: "tool_call", call_id: "call_1", name: "read", arguments: { path: "notes.txt" } },
   ]);
 });
@@ -138,7 +147,9 @@ test("an execution that starts before the previous one's events arrive gets a re
   // The first recording closed with its reply; the second is still open and recording.
   assert.equal(backend.to("/exec/traces").length, 2);
   assert.equal(backend.to("/complete").length, 1);
-  assert.deepEqual(backend.to("/exec/log-fields")[0]!.body.payload, { trace_id: "trace-1", trace_input: "First", trace_output: "One" });
+  assert.deepEqual(backend.to("/end").map((call) => [call.path, call.body.turn_output]), [
+    ["/exec/traces/trace-1/turns/turn-1/end", "One"],
+  ]);
   assert.equal(backend.calls.filter((call) => call.body.outcome?.status === "cancelled").length, 0);
   await host.emit(
     { type: "session.step.started", data: { sessionID: "ses_1", assistantMessageID: "msg_2", started: Date.now() } },
@@ -160,6 +171,57 @@ test("a prompt sent while OpenCode works starts its turn when it reaches the mod
   delivered.messages.push({ id: "user:Second", role: "user", content: [{ type: "text", text: "Second" }] });
   await host.hook("session.context", delivered);
   assert.deepEqual(backend.to("/turns").map((call) => call.body.turn_input), ["First", "Second"]);
+});
+
+test("each prompt's turn ends with its own reply, also when the reply arrives after the next turn starts", async () => {
+  const host = await fakeHost(backend.url);
+  const event = (type: string, message: string, data: Record<string, unknown> = {}) => ({
+    type,
+    data: { sessionID: "ses_1", assistantMessageID: message, ...data },
+  });
+  await host.hook("session.prompt", { sessionID: "ses_1", messageID: "user:First", prompt: { text: "First" } });
+  await host.hook("session.context", contextEvent("ses_1", "First"));
+  await host.emit(event("session.step.started", "msg_1", { started: Date.now() }));
+  await host.hook("session.prompt", { sessionID: "ses_1", messageID: "user:Second", prompt: { text: "Second" } });
+  const delivered = contextEvent("ses_1", "First");
+  delivered.messages.push({ id: "user:Second", role: "user", content: [{ type: "text", text: "Second" }] });
+  await host.hook("session.context", delivered);
+  // The first turn still waits for its reply.
+  assert.equal(backend.to("/end").length, 0);
+  await host.emit(
+    event("session.text.ended", "msg_1", { text: "One" }),
+    event("session.step.ended", "msg_1", { finish: "stop", tokens }),
+    event("session.step.started", "msg_2", { started: Date.now() }),
+    event("session.text.ended", "msg_2", { text: "Two" }),
+    event("session.step.ended", "msg_2", { finish: "stop", tokens }),
+  );
+  await host.hook("session.experimental.idle", { sessionID: "ses_1", background: [] });
+  await host.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
+
+  const [first, second] = backend.to("/steps").map((call) => call.body.step_uuid);
+  assert.deepEqual(backend.to("/turns").map((call) => call.body.turn_input), ["First", "Second"]);
+  assert.deepEqual(
+    backend.to("/end").map((call) => [call.path.split("/").at(-2), call.body.turn_output, call.body.step_uuid]),
+    [["turn-1", "One", first], ["turn-2", "Two", second]],
+  );
+  // Each turn ends after its step finished.
+  const index = (path: string) => backend.calls.findIndex((call) => call.path.endsWith(path));
+  assert.ok(index(`/steps/${first}/finalize`) < index("/turn-1/end"));
+  assert.ok(index(`/steps/${second}/finalize`) < index("/turn-2/end"));
+  assert.equal(backend.to("/complete").length, 1);
+});
+
+test("a subagent's turn ends with the subagent's answer", async () => {
+  const host = await fakeHost(backend.url, { parents: { ses_child: "ses_1" } });
+  await host.hook("session.prompt", { sessionID: "ses_1", messageID: "user:Delegate", prompt: { text: "Delegate" } });
+  await host.hook("session.context", contextEvent("ses_1", "Delegate"));
+  await host.turn("ses_child", "Read notes", "msg_child", "The notes say 42.");
+  await host.hook("session.experimental.idle", { sessionID: "ses_child", background: [] });
+  await host.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_child" } });
+
+  const [end] = backend.to("/end");
+  assert.equal(end!.path, "/exec/traces/trace-2/turns/turn-2/end");
+  assert.equal(end!.body.turn_output, "The notes say 42.");
 });
 
 test("a prepared request that was never sent is cancelled, and the next reply pairs with its own request", async () => {
@@ -239,8 +301,11 @@ test("the next execution continues the trace without overwriting its input when 
 
   assert.deepEqual(backend.to("/exec/traces").map((call) => call.body.trace_id), ["opencode:ses_1", "opencode:ses_1"]);
   assert.deepEqual(backend.to("/turns").map((call) => call.body.turn_input ?? null), ["First", null]);
-  // The reply had no text, so neither the trace's input nor its output is rewritten.
-  assert.equal(backend.to("/exec/log-fields").length, 1);
+  // The reply had no text, so the second turn ends without an output.
+  assert.deepEqual(backend.to("/end").map((call) => call.body), [
+    { turn_output: "Done.", step_uuid: backend.to("/steps")[0]!.body.step_uuid },
+    { turn_output: null, step_uuid: null },
+  ]);
 });
 
 test("an unreachable server never fails OpenCode, and the next prompt tries again", async () => {
@@ -273,7 +338,7 @@ test("unloading waits for a recording that is still closing", async () => {
   await host.turn("ses_1", "Hi");
   await host.hook("session.experimental.idle", { sessionID: "ses_1", background: [] });
   // OpenCode may exit right after unloading, while the ended execution's recording closes.
-  backend.delay(/\/log-fields$/, 300);
+  backend.delay(/\/end$/, 300);
   await host.emit({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } });
   await host.dispose();
   assert.equal(backend.to("/complete").length, 1);
