@@ -49,14 +49,16 @@ test("records a prompt as a turn on the session's trace, with lessons added to t
   // The step reports what was sent: the conversation, then the lessons.
   assert.equal(finish.body.execution.injected_retrieval_id, "retrieval-1");
   assert.equal(finish.body.execution.input.messages.at(-1).content[0].text, "Use a deterministic clock.");
-  // The turn ends with the reply as its output, after the step that produced it, and the
-  // trace's own input and output are left alone.
+  // The turn ends with the reply as its output, after the step that produced it.
   const [end] = backend.to("/end");
   assert.equal(end!.path, "/exec/traces/trace-1/turns/turn-1/end");
   assert.deepEqual(end!.body, { turn_output: "Done.", step_uuid: started!.body.step_uuid });
   assert.ok(backend.calls.indexOf(finish) < backend.calls.indexOf(end!));
   assert.ok(backend.calls.indexOf(end!) < backend.calls.indexOf(backend.to("/complete")[0]!));
-  assert.equal(backend.to("/exec/log-fields").length, 0);
+  // The trace shows the latest prompt and reply.
+  const log = backend.to("/exec/log-fields")[0]!;
+  assert.equal(log.body.payload.trace_input, "Fix the failing test");
+  assert.equal(log.body.payload.trace_output, "Done.");
   assert.equal(backend.to("/complete").length, 1);
   // Credentials travel in headers only, never in recorded data.
   assert.doesNotMatch(JSON.stringify(backend.calls.map((call) => call.body)), /agent-secret|recording-secret/);
@@ -150,6 +152,7 @@ test("an execution that starts before the previous one's events arrive gets a re
   assert.deepEqual(backend.to("/end").map((call) => [call.path, call.body.turn_output]), [
     ["/exec/traces/trace-1/turns/turn-1/end", "One"],
   ]);
+  assert.deepEqual(backend.to("/exec/log-fields")[0]!.body.payload, { trace_id: "trace-1", trace_input: "First", trace_output: "One" });
   assert.equal(backend.calls.filter((call) => call.body.outcome?.status === "cancelled").length, 0);
   await host.emit(
     { type: "session.step.started", data: { sessionID: "ses_1", assistantMessageID: "msg_2", started: Date.now() } },
@@ -208,6 +211,7 @@ test("each prompt's turn ends with its own reply, also when the reply arrives af
   const index = (path: string) => backend.calls.findIndex((call) => call.path.endsWith(path));
   assert.ok(index(`/steps/${first}/finalize`) < index("/turn-1/end"));
   assert.ok(index(`/steps/${second}/finalize`) < index("/turn-2/end"));
+  assert.deepEqual(backend.to("/exec/log-fields")[0]!.body.payload, { trace_id: "trace-1", trace_input: "Second", trace_output: "Two" });
   assert.equal(backend.to("/complete").length, 1);
 });
 
@@ -306,6 +310,8 @@ test("the next execution continues the trace without overwriting its input when 
     { turn_output: "Done.", step_uuid: backend.to("/steps")[0]!.body.step_uuid },
     { turn_output: null, step_uuid: null },
   ]);
+  // Nor are the trace's input and output rewritten.
+  assert.equal(backend.to("/exec/log-fields").length, 1);
 });
 
 test("an unreachable server never fails OpenCode, and the next prompt tries again", async () => {

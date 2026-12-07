@@ -12,8 +12,10 @@ import {
   closeRecording,
   endTurn,
   exportRecording,
+  getTraceId,
   openRecording,
   resumeRecording,
+  SovaraClient,
   startStep,
   startTurn,
   type Call,
@@ -64,6 +66,8 @@ interface ModelStep {
  * in the background, in order; closing the recording waits for them.
  */
 class Recording {
+  /** The latest prompt and reply, written to the trace when the recording closes. */
+  latest: { input?: string; output?: string } = {};
   /** Model steps whose request was prepared but not yet sent, oldest first. */
   readonly prepared: ModelStep[] = [];
   /** Sent model steps by OpenCode's assistant message ID. */
@@ -182,6 +186,7 @@ export class SessionRecorder {
     // Work without a prompt, such as a subagent's result arriving, is a turn without input.
     const inputs = delivered.length ? delivered : opened ? [undefined] : [];
     for (const input of inputs) {
+      if (input !== undefined) recording.latest.input = input;
       const previous = recording.turns.at(-1);
       if (previous) {
         previous.done = true;
@@ -290,7 +295,10 @@ export class SessionRecorder {
       reportInBackground(model.step, "fail", [outcome.error, { output, execution: model.execution }]);
     } else {
       const reply = text(model.content);
-      if (reply && !model.turn.ended) model.turn.output = { text: reply, step: model.step };
+      if (reply) {
+        recording.latest.output = reply;
+        if (!model.turn.ended) model.turn.output = { text: reply, step: model.step };
+      }
       reportInBackground(model.step, "finish", [output, { execution: model.execution }]);
     }
     // Sent after the report, so the turn ends once its last step has.
@@ -363,7 +371,10 @@ export class SessionRecorder {
     await Promise.all(recordings.map((recording) => this.close(recording, reason)));
   }
 
-  /** Cancel pending steps, end the recording's turns and close it. */
+  /**
+   * Cancel pending steps, end the recording's turns, write the trace's latest input and output,
+   * and close the recording.
+   */
   private async close(recording: Recording, reason: string): Promise<void> {
     const pending = [
       ...recording.prepared.map((model) => model.step),
@@ -379,6 +390,16 @@ export class SessionRecorder {
           return this.endTurn(turn);
         }),
       );
+      // Only what this recording produced; the trace keeps earlier values otherwise.
+      const { input: traceInput, output: traceOutput } = recording.latest;
+      if (traceInput !== undefined || traceOutput !== undefined)
+        await this.resume(recording.recordingHandle, () =>
+          new SovaraClient({ projectName: this.projectName, ...this.connection }).log({
+            traceId: getTraceId()!,
+            traceInput,
+            traceOutput,
+          }),
+        );
     } finally {
       // Waits for the step reports and turn ends still being sent.
       await withShortRetries(() => closeRecording(recording.recordingHandle, { fetch: this.connection.fetch }));
