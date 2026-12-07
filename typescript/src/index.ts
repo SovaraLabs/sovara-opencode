@@ -106,8 +106,7 @@ export function createPlugin(connection: Connection = {}): Plugin.Plugin {
         const message: string = event.data.assistantMessageID;
         switch (event.type) {
           case "session.step.started":
-            recorder.dispatched(message, event.data.started);
-            break;
+            return recorder.dispatched(message, event.data.started);
           case "session.text.ended":
             recorder.replied(message, { type: "text", text: event.data.text });
             break;
@@ -121,16 +120,14 @@ export function createPlugin(connection: Connection = {}): Plugin.Plugin {
             recorder.toolCalled(message, event.data.id, event.data.input);
             break;
           case "session.step.ended":
-            recorder.settle(message, { finish: event.data.finish, tokens: event.data.tokens });
-            break;
+            return recorder.settle(message, { finish: event.data.finish, tokens: event.data.tokens });
           // A retried request reuses its assistant message: the failed attempt ends here.
           case "session.retry.scheduled":
           case "session.step.failed":
-            recorder.settle(message, {
+            return recorder.settle(message, {
               error: { type: event.data.error.type, message: event.data.error.message },
               tokens: event.data.tokens,
             });
-            break;
           case "session.deleted":
             sessions.delete(event.data.sessionID);
             return recorder.closeAll("SessionDeleted");

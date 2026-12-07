@@ -5,10 +5,12 @@
  * recording on the session's trace, and each prompt starts a turn in it when it reaches the
  * model. Model steps start in the `context` hook, with lessons, and tool steps in the tool hooks;
  * these run in order with the session. A model step's reply and token counts arrive later on the
- * event stream, matched by the assistant message OpenCode creates for the request.
+ * event stream, matched by the assistant message OpenCode creates for the request. A turn ends
+ * with its last text reply as its output once no reply of its own is still to come.
  */
 import {
   closeRecording,
+  endTurn,
   exportRecording,
   getTraceId,
   openRecording,
@@ -24,7 +26,7 @@ import {
   type Message,
   type Step,
 } from "@sovara/sdk";
-import { jsonValue, report, withShortRetries, type Ending } from "@sovara/sdk/integration";
+import { jsonValue, reportInBackground, withShortRetries } from "@sovara/sdk/integration";
 import { conversation, text, usage, type ModelRequest } from "./convert.js";
 
 type Tokens = Parameters<typeof usage>[0];
@@ -33,9 +35,24 @@ export type Connection = { url?: string; agentToken?: string; fetch?: typeof glo
 /** How a model step ended, from OpenCode's step events. */
 export type ModelOutcome = { finish: string; tokens: Tokens } | { error: ErrorInfo; tokens?: Tokens };
 
+/** A turn of a recording and the answer it ends with. */
+class Turn {
+  /** The latest text reply and the model step that produced it. */
+  output?: { text: string; step: Step };
+  /** This turn's model steps whose reply has not arrived. */
+  replies = 0;
+  /** Set when no more steps join the turn: the next turn started or the recording closes. */
+  done = false;
+  ended = false;
+
+  /** A secret, never shown or logged. */
+  constructor(readonly handle: string) {}
+}
+
 /** A model step, with the reply content gathered from the event stream. */
 interface ModelStep {
   step: Step;
+  turn: Turn;
   execution?: Execution;
   /** When its request was prepared, in epoch milliseconds. */
   preparedAt: number;
@@ -44,7 +61,10 @@ interface ModelStep {
   toolNames: Map<string, string>;
 }
 
-/** One execution's recording and the steps still open in it. */
+/**
+ * One execution's recording and the steps still open in it. Step reports and turn ends are sent
+ * in the background, in order; closing the recording waits for them.
+ */
 class Recording {
   /** The latest prompt and reply, written to the trace when the recording closes. */
   latest: { input?: string; output?: string } = {};
@@ -53,24 +73,19 @@ class Recording {
   /** Sent model steps by OpenCode's assistant message ID. */
   readonly models = new Map<string, ModelStep>();
   readonly tools = new Map<string, Step>();
-  /** Step reports still being sent; the recording closes after them. */
-  readonly reports = new Set<Promise<unknown>>();
+  /** Every turn started in this recording, the current one last. */
+  readonly turns: Turn[] = [];
 
-  /** Handles are secrets, never shown or logged; each turn starts from `recordingHandle`. */
-  turnHandle: string;
+  /** A secret, never shown or logged; each turn starts from it. */
+  constructor(readonly recordingHandle: string) {}
 
-  constructor(readonly recordingHandle: string) {
-    this.turnHandle = recordingHandle;
+  /** The handle new steps and subagents join: the current turn's. */
+  get turnHandle(): string {
+    return this.turns.at(-1)?.handle ?? this.recordingHandle;
   }
 
   get awaitingReplies(): boolean {
     return this.prepared.length > 0 || this.models.size > 0;
-  }
-
-  /** Report a step's outcome without holding up OpenCode; a failure is logged by type only. */
-  report(step: Step, ending: Ending, ...args: unknown[]): void {
-    const sent = report(step, ending, args, { propagating: true }).finally(() => this.reports.delete(sent));
-    this.reports.add(sent);
   }
 }
 
@@ -146,6 +161,17 @@ export class SessionRecorder {
     return new Recording(handle);
   }
 
+  /**
+   * End a turn with its answer once no more steps join it and its replies have arrived. Sent in
+   * the background after the turn's step reports.
+   */
+  private async endTurn(turn: Turn): Promise<void> {
+    if (!turn.done || turn.replies > 0 || turn.ended) return;
+    turn.ended = true;
+    const { text, step } = turn.output ?? {};
+    await this.resume(turn.handle, () => endTurn(text, { step }));
+  }
+
   /** The current recording, with a turn for each submitted prompt this request delivers. */
   private async turn(request: ModelRequest): Promise<Recording> {
     const delivered: string[] = [];
@@ -161,10 +187,16 @@ export class SessionRecorder {
     const inputs = delivered.length ? delivered : opened ? [undefined] : [];
     for (const input of inputs) {
       if (input !== undefined) recording.latest.input = input;
-      recording.turnHandle = await this.resume(recording.recordingHandle, async () => {
+      const previous = recording.turns.at(-1);
+      if (previous) {
+        previous.done = true;
+        await this.endTurn(previous);
+      }
+      const handle = await this.resume(recording.recordingHandle, async () => {
         await startTurn(input);
         return exportRecording()!;
       });
+      recording.turns.push(new Turn(handle));
     }
     return recording;
   }
@@ -187,8 +219,10 @@ export class SessionRecorder {
         metadata: { opencode_session_id: this.sessionID, agent: request.agent },
       };
       const preparedAt = Date.now();
-      const step = await this.resume(recording.turnHandle, () => startStep(call, { lessons: true }));
-      const model: ModelStep = { step, preparedAt, content: [], toolNames: new Map() };
+      const turn = recording.turns.at(-1)!;
+      const step = await this.resume(turn.handle, () => startStep(call, { lessons: true }));
+      const model: ModelStep = { step, turn, preparedAt, content: [], toolNames: new Map() };
+      turn.replies += 1;
       recording.prepared.push(model);
       const lessons = step.lessonContext;
       if (!lessons?.text) return;
@@ -206,12 +240,17 @@ export class SessionRecorder {
    * message. The request is the latest one prepared by then: earlier ones were never sent, as
    * when a request too large for the model is compacted first.
    */
-  dispatched(assistantMessageID: string, sentAt: number): void {
+  async dispatched(assistantMessageID: string, sentAt: number): Promise<void> {
     for (const recording of this.recordings) {
       const index = recording.prepared.findLastIndex((model) => model.preparedAt <= sentAt);
       if (index < 0) continue;
-      for (const unsent of recording.prepared.splice(0, index)) recording.report(unsent.step, "cancel", "NotSent");
+      const unsent = recording.prepared.splice(0, index);
       recording.models.set(assistantMessageID, recording.prepared.shift()!);
+      for (const model of unsent) {
+        reportInBackground(model.step, "cancel", ["NotSent"]);
+        model.turn.replies -= 1;
+      }
+      await Promise.all(unsent.map((model) => this.endTurn(model.turn)));
       return;
     }
   }
@@ -237,24 +276,33 @@ export class SessionRecorder {
     });
   }
 
-  /** The reply to a model request ended, or the request failed (also before a retry). */
-  settle(assistantMessageID: string, outcome: ModelOutcome): void {
+  /**
+   * The reply to a model request ended, or the request failed (also before a retry). The latest
+   * text reply is its turn's answer.
+   */
+  async settle(assistantMessageID: string, outcome: ModelOutcome): Promise<void> {
     const found = this.model(assistantMessageID);
     if (!found) return;
     const { recording, model } = found;
     recording.models.delete(assistantMessageID);
+    model.turn.replies -= 1;
     const output = {
       message: { role: "assistant" as const, content: model.content },
       ...("finish" in outcome ? { stop_reason: outcome.finish } : {}),
       ...(outcome.tokens ? { usage: usage(outcome.tokens) } : {}),
     };
     if ("error" in outcome) {
-      recording.report(model.step, "fail", outcome.error, { output, execution: model.execution });
-      return;
+      reportInBackground(model.step, "fail", [outcome.error, { output, execution: model.execution }]);
+    } else {
+      const reply = text(model.content);
+      if (reply) {
+        recording.latest.output = reply;
+        if (!model.turn.ended) model.turn.output = { text: reply, step: model.step };
+      }
+      reportInBackground(model.step, "finish", [output, { execution: model.execution }]);
     }
-    const reply = text(model.content);
-    if (reply) recording.latest.output = reply;
-    recording.report(model.step, "finish", output, { execution: model.execution });
+    // Sent after the report, so the turn ends once its last step has.
+    await this.endTurn(model.turn);
   }
 
   async toolStarted(id: string, name: string, input: unknown): Promise<void> {
@@ -280,8 +328,8 @@ export class SessionRecorder {
     const step = recording?.tools.get(id);
     if (!recording || !step) return;
     recording.tools.delete(id);
-    if ("error" in outcome) recording.report(step, "fail", outcome.error);
-    else recording.report(step, "finish", jsonValue(outcome.output));
+    if ("error" in outcome) reportInBackground(step, "fail", [outcome.error]);
+    else reportInBackground(step, "finish", [jsonValue(outcome.output)]);
   }
 
   /**
@@ -323,20 +371,29 @@ export class SessionRecorder {
     await Promise.all(recordings.map((recording) => this.close(recording, reason)));
   }
 
-  /** End pending steps, write the trace's latest input and output, and close the recording. */
+  /**
+   * Cancel pending steps, end the recording's turns, write the trace's latest input and output,
+   * and close the recording.
+   */
   private async close(recording: Recording, reason: string): Promise<void> {
-    await Promise.allSettled(recording.reports);
     const pending = [
       ...recording.prepared.map((model) => model.step),
       ...[...recording.models.values()].map((model) => model.step),
       ...recording.tools.values(),
     ];
-    const { input: traceInput, output: traceOutput } = recording.latest;
-    await Promise.allSettled(pending.map((step) => withShortRetries(() => step.cancel(reason))));
+    for (const step of pending) reportInBackground(step, "cancel", [reason]);
     try {
+      await Promise.all(
+        recording.turns.map((turn) => {
+          turn.done = true;
+          turn.replies = 0;
+          return this.endTurn(turn);
+        }),
+      );
       // Only what this recording produced; the trace keeps earlier values otherwise.
+      const { input: traceInput, output: traceOutput } = recording.latest;
       if (traceInput !== undefined || traceOutput !== undefined)
-        await this.resume(recording.turnHandle, () =>
+        await this.resume(recording.recordingHandle, () =>
           new SovaraClient({ projectName: this.projectName, ...this.connection }).log({
             traceId: getTraceId()!,
             traceInput,
@@ -344,6 +401,7 @@ export class SessionRecorder {
           }),
         );
     } finally {
+      // Waits for the step reports and turn ends still being sent.
       await withShortRetries(() => closeRecording(recording.recordingHandle, { fetch: this.connection.fetch }));
     }
   }

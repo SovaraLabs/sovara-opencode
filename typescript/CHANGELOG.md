@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- End each prompt's turn with the agent's answer and the model step that produced it, so Sovara
+  can evaluate every turn. The trace's input and output still show the latest prompt and reply.
+- Require `@sovara/sdk` 0.13.
+
 ## 0.1.0
 
 - Record OpenCode 2 and OpenWork sessions in Sovara: each prompt is a turn on the session's trace,

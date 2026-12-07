@@ -35,8 +35,9 @@ Requires OpenCode 2.2 to 2.4, or the OpenWork desktop app.
 
 ## Using Sovara
 
-Each OpenCode session is recorded as a trace: prompts, model requests and replies with token
-counts, tool calls, and subagents as child traces. Relevant lessons are added to each model
+Each OpenCode session is recorded as a trace: each prompt is a turn that ends with the agent's
+answer, with its model requests and replies (with token counts), tool calls, and subagents as
+child traces. Relevant lessons are added to each model
 request.
 
 The plugin records to the server you signed in to with `sovara login`. To use another server or

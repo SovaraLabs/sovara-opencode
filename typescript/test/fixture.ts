@@ -67,7 +67,7 @@ export async function fixtureServer() {
           component: "exec-server",
           contracts: { "runner-api": [5, 6] },
         },
-        features: {},
+        features: { turn_end: true },
       };
     else if (path === "/exec/traces") response = recording();
     else if (path.endsWith("/subtraces")) {
