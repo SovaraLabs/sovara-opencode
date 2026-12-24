@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Allow every OpenCode 2 release from 2.2.6. Tested up to 2.6.7.
 
