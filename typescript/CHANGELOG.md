@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Allow every OpenCode 2 release from 2.2.6. Tested up to 2.6.7.
+
 ## 0.1.0
 
 - End each prompt's turn with the agent's answer and the model step that produced it, so Sovara
