@@ -8,7 +8,7 @@ they use it, and improve it together.
 Bring your team's domain knowledge into OpenCode and OpenWork and review agent sessions together
 with Sovara.
 
-Requires OpenCode 2.2 to 2.4, or the OpenWork desktop app.
+Requires OpenCode 2.2 or newer, or the OpenWork desktop app.
 
 ## Getting started
 

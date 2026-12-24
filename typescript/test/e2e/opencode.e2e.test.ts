@@ -129,7 +129,7 @@ test.skipIf(!available)(
       assert.ok(statuses.length >= 3);
       assert.ok(statuses.every((status: string) => status === "completed"), JSON.stringify(statuses));
 
-      // One turn per prompt, each ended with the answer and the model step that produced it.
+      // One turn per prompt, in order, each ended with the answer and the model step that produced it.
       const answered = (turn: any) => {
         const step = [...recording.steps, ...subagent.steps].find((row: any) => row.step_uuid === turn.turn_output_step_uuid);
         assert.ok(step, JSON.stringify(turn));
@@ -138,11 +138,20 @@ test.skipIf(!available)(
         assert.ok(turn.ended_at);
         return [turn.turn_input, turn.turn_output];
       };
-      assert.deepEqual(recording.turns.map(answered), [
+      const turns = recording.turns.map(answered);
+      assert.deepEqual(turns.filter(([input]: string[]) => input !== null), [
         ["What do the notes say?", "Answer to: What do the notes say?"],
         ["Thanks, anything else?", "Answer to: Thanks, anything else?"],
       ]);
-      assert.deepEqual(subagent.turns.map((turn: any) => answered(turn)[1]), ["Answer to: Read notes.txt."]);
+      // Newer OpenCode versions run subagents in the background: the result arrives after the
+      // answer, without a prompt, so it is a turn without input. Older ones wait for the subagent.
+      const background = JSON.stringify(model.requests).includes("<background-result");
+      const unprompted = turns.filter(([input]: string[]) => input === null);
+      assert.equal(unprompted.length, background ? 1 : 0);
+      if (background) assert.match(unprompted[0][1], /^Answer to: <background-result /);
+      // OpenCode puts an introduction before the subagent's prompt.
+      assert.equal(subagent.turns.length, 1);
+      assert.match(answered(subagent.turns[0])[1], /^Answer to: [^]*Read notes\.txt\.$/);
     } finally {
       model.server.close();
       if (backend.exitCode === null) {
